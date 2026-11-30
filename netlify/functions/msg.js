@@ -1,9 +1,260 @@
+// DaffzHub server (msg) - one self-contained file (helpers are inside, nothing else to upload)
+const __mods = {
+"_limits": function (module, exports, require) {
+// DaffzHub limits (shared by msg and chat). Counts live in Supabase (dh_usage, dh_usage_day), never on the phone.
+// Needs the SQL functions dh_take, dh_take_target and dh_day_inc (service key only).
+const LIMITS = {
+  msg: { max: 80, window: 86400 },        // messages per 24 hours
+  control: { max: 2, window: 86400 },     // different players you may control per 24 hours
+  chat: { max: 20, window: 86400 },       // ChatBot messages per 24 hours (base; tightened when the server is busy)
+  strike: { max: 4, window: 86400 },      // 4 filter violations in 24 hours = 2 hour block
+  fb: { max: 3, window: 86400 },          // feedback notes per user per 24 hours
+  chatIp: { max: 60, window: 86400 },     // ChatBot messages per network (IP) per 24 hours, shared by everyone behind it
+  chatYoung: 5,                           // ChatBot messages per 24 hours for an account younger than YOUNG_DAYS
+};
+const YOUNG_DAYS = 30;
+const STRIKE_BAN_MS = 2 * 3600000;
+const CHAT_DAY_MAX = Number(process.env.CHAT_DAY_MAX) || 1000;   // whole-server ChatBot messages per day (set it to about 80% of your Gemini quota)
+
+function fmtWait(sec) {
+  const h = Math.floor(sec / 3600), m = Math.ceil((sec % 3600) / 60);
+  return h > 0 ? h + "h " + (m % 60) + "m" : Math.max(1, m) + "m";
+}
+
+// ---------------- message filter ----------------
+const RUDE_LONG = ["anjing", "anjink", "bangsat", "bajingan", "kontol", "memek", "ngentot", "ngentod", "goblok", "tolol", "brengsek", "keparat", "pepek", "jancok", "jancuk", "fuck", "bitch", "nigger", "nigga", "cunt", "bastard", "asshole", "motherfucker", "whore", "slut"];
+const RUDE_WORD = ["asu", "babi", "dick", "shit", "kntl", "mmk", "ajg", "anjg", "bgst", "tlol", "pussy", "fck"];
+const SELL_VERB = ["jual", "jualan", "dijual", "wts", "sell", "selling", "sale", "beli", "wtb", "buy", "buying", "trade", "tuker", "jasa", "joki", "topup", "murah", "cheap"];
+const SELL_NOUN = ["akun", "account", "acc", "robux", "rbx", "limited", "limiteds", "ugc", "gamepass", "rbxs", "cookie", "cookies", "item", "pet", "pets", "bahan", "nitro", "discord", "voucher"];
+const MAP = { "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "!": "i" };
+
+function normalize(text) {
+  let t = String(text || "").toLowerCase();
+  t = t.replace(/[01345 7@$!]/g, (c) => (MAP[c] !== undefined ? MAP[c] : c));
+  t = t.replace(/(.)\1{2,}/g, "$1$1");           // aaaa -> aa
+  return t;
+}
+
+// ---------------- links ----------------
+const TLDS = "com|net|org|gg|xyz|io|ly|link|cc|tk|ml|ga|cf|gq|top|info|club|vip|site|online|shop|store|app|dev|ru|tv|sh|gl";
+const LINK_RES = [
+  /\bhttps?:\/\//, /\bwww\./, /\bwa\.me\b/, /\bt\.me\b/, /\bdiscord\.(gg|com)\b/, /\bgg\/[a-z0-9]{3,}/,
+  new RegExp("\\b[a-z0-9-]{2,}\\.(" + TLDS + ")\\b"),
+];
+// true if the text has a link. roblox.com links are allowed. "site dot com" and "site (.) com" are caught too.
+function hasLink(text) {
+  let t = String(text || "").toLowerCase().replace(/\b([a-z0-9-]+\.)*roblox\.com\b/g, " ");
+  const plain = (x) => LINK_RES.some((re) => re.test(x));
+  if (plain(t)) return true;
+  t = t.replace(/\s*[\(\[\{]\s*(dot|\.)\s*[\)\]\}]\s*/g, ".").replace(new RegExp("\\s+dot\\s+(?=(" + TLDS + ")\\b)", "g"), ".").replace(/\s*\.\s*(?=(com|gg|xyz|link)\b)/g, ".");
+  return plain(t);
+}
+
+// returns null if the message is fine, or a short reason
+function filterMessage(text) {
+  const raw = String(text || "");
+  if (hasLink(raw)) return "links are not allowed";
+  const t = normalize(raw);
+  const squashed = t.replace(/[^a-z]/g, "");     // "a n j i n g" and "a.n.j.i.n.g" are caught too
+  for (const w of RUDE_LONG) {
+    if (squashed.indexOf(w) >= 0) return "rude words";
+  }
+  const words = t.split(/[^a-z]+/).filter(Boolean);
+  for (const w of words) {
+    if (RUDE_WORD.indexOf(w) >= 0) return "rude words";
+  }
+  const hasVerb = words.some((w) => SELL_VERB.indexOf(w) >= 0);
+  const hasNoun = words.some((w) => SELL_NOUN.indexOf(w) >= 0);
+  const nums = /(\d+\s*(k|rb|ribu|rbx|robux|idr|rp)\b)|(\brp\s*\d)/i.test(raw);
+  if (hasVerb && hasNoun) return "selling or buying accounts or items";
+  if (hasNoun && nums && words.some((w) => ["akun", "account", "acc"].indexOf(w) >= 0)) return "selling or buying accounts or items";
+  return null;
+}
+
+// the "DaffzBot" guard for the Message tab: text shapes that are spam or made to freeze other phones. Returns a short reason or null.
+function spamCheck(text) {
+  const raw = String(text || "");
+  if (/(.)\1{11,}/u.test(raw)) return "spam text";
+  if ((raw.match(/[\u200B-\u200F\u2028-\u202F\u2060-\u206F\uFEFF]/g) || []).length >= 3) return "hidden characters";
+  if ((raw.match(/[\u0300-\u036F\u0483-\u0489\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF]/g) || []).length >= 8) return "spam text";
+  if (/\S{46,}/.test(raw)) return "spam text";
+  const words = raw.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length >= 8) {
+    const c = {};
+    let top = 0;
+    for (const w of words) { c[w] = (c[w] || 0) + 1; if (c[w] > top) top = c[w]; }
+    if (top >= 6 && top / words.length >= 0.6) return "repeated words";
+  }
+  return null;
+}
+
+// ---------------- Supabase helpers ----------------
+function make(base, sb) {
+  const root = base.replace(/\/+$/, "") + "/rest/v1/";
+  async function rpc(fn, args) {
+    const r = await fetch(root + "rpc/" + fn, { method: "POST", headers: sb, body: JSON.stringify(args) });
+    if (!r.ok) throw new Error("rpc " + fn + " " + r.status);
+    return r.json();
+  }
+  const first = (rows) => (Array.isArray(rows) ? rows[0] : rows);
+  return {
+    // one use of a feature. { ok, used, left, resetIn }
+    async take(uid, feature, max, window) {
+      const r = first(await rpc("dh_take", { p_uid: uid, p_feature: feature, p_max: max, p_window: window }));
+      return { ok: !!r.ok, used: r.used, left: Math.max(0, max - r.used), resetIn: r.reset_in };
+    },
+    async takeTarget(uid, feature, target, max, window) {
+      const r = first(await rpc("dh_take_target", { p_uid: uid, p_feature: feature, p_target: target, p_max: max, p_window: window }));
+      return { ok: !!r.ok, used: r.used, left: Math.max(0, max - r.used), resetIn: r.reset_in };
+    },
+    async dayInc(feature) { return rpc("dh_day_inc", { p_feature: feature }); },
+    async dayGet(feature) {
+      const d = new Date().toISOString().slice(0, 10);
+      const r = await fetch(root + "dh_usage_day?select=count&day=eq." + d + "&feature=eq." + encodeURIComponent(feature) + "&limit=1", { headers: sb });
+      if (!r.ok) throw new Error("day");
+      const rows = await r.json();
+      return rows[0] ? rows[0].count : 0;
+    },
+    // what is left for this user (without using anything)
+    async peek(uid) {
+      const r = await fetch(root + "dh_usage?select=feature,window_start,count&uid=eq." + uid, { headers: sb });
+      if (!r.ok) throw new Error("peek");
+      const rows = await r.json();
+      const out = {};
+      for (const name of ["msg", "control", "chat"]) {
+        const L = LIMITS[name];
+        const row = rows.find((x) => x.feature === name);
+        const resetAt = row ? new Date(row.window_start).getTime() + L.window * 1000 : 0;
+        const live = row && resetAt > Date.now();
+        out[name] = { max: L.max, left: live ? Math.max(0, L.max - row.count) : L.max, resetIn: live ? Math.ceil((resetAt - Date.now()) / 1000) : 0 };
+      }
+      return out;
+    },
+  };
+}
+
+// a number for an IP address, so the same per-user counter (dh_take) can count per network
+function ipKey(ip) {
+  return parseInt(require("crypto").createHash("sha256").update("dh-ip|" + String(ip)).digest("hex").slice(0, 10), 16);
+}
+
+// is this Roblox account younger than YOUNG_DAYS? (cached; if Roblox does not answer, the account counts as normal)
+const ageCache = new Map();
+async function isYoung(uid) {
+  const c = ageCache.get(uid);
+  if (c && Date.now() - c.t < 6 * 3600000) return c.young;
+  let young = false;
+  try {
+    const r = await fetch("https://users.roblox.com/v1/users/" + uid, { signal: AbortSignal.timeout(2500) });
+    if (r.ok) {
+      const d = await r.json();
+      const made = Date.parse(d && d.created);
+      if (made) young = Date.now() - made < YOUNG_DAYS * 86400000;
+    }
+  } catch (e) { return false; }
+  if (ageCache.size > 5000) ageCache.clear();
+  ageCache.set(uid, { young, t: Date.now() });
+  return young;
+}
+
+// ChatBot limit for one user depends on how full the whole server's day is
+function chatTier(dayCount) {
+  const f = dayCount / CHAT_DAY_MAX;
+  if (f >= 0.98) return { off: true, max: 0 };
+  if (f >= 0.8) return { off: false, max: 5 };
+  if (f >= 0.5) return { off: false, max: 10 };
+  return { off: false, max: LIMITS.chat.max };
+}
+
+module.exports = { LIMITS, STRIKE_BAN_MS, CHAT_DAY_MAX, YOUNG_DAYS, fmtWait, filterMessage, spamCheck, hasLink, normalize, make, chatTier, ipKey, isYoung };
+
+},
+"_guard": function (module, exports, require) {
+// Extra protection for the Feedback box, in front of the message server: no links, the same note twice is thrown away
+// quietly, 3 notes per user per 24 hours, 5 per network (IP) per hour. Everything else goes straight to the message server.
+const LM = require("./_limits");
+const hitsFb = new Map();
+const seen = new Map();
+
+function count(map, key, windowMs) {
+  const now = Date.now();
+  const list = (map.get(key) || []).filter((t) => now - t < windowMs);
+  list.push(now);
+  map.set(key, list);
+  if (map.size > 5000) map.clear();
+  return list.length;
+}
+
+module.exports = function guard(core) {
+  return {
+    handler: async (event) => {
+      let b = null;
+      try { b = JSON.parse(event.body || "{}"); } catch (e) { /* the core answers Bad JSON */ }
+      if (!b || b.action !== "feedback" || event.httpMethod !== "POST") return core.handler(event);
+      const send = (code, obj) => ({ statusCode: code, headers: { "Content-Type": "application/json" }, body: JSON.stringify(obj) });
+      const h = event.headers || {};
+      const ip = String(h["x-nf-client-connection-ip"] || h["x-forwarded-for"] || "unknown").split(",")[0].trim();
+      if (count(hitsFb, ip, 3600000) > 5) return send(429, { error: "Too many feedback messages. Try again in a while." });
+      const text = String(b.text == null ? "" : b.text);
+      if (LM.hasLink(text)) return send(400, { error: "Links are not allowed in feedback" });
+      const key = LM.normalize(text).replace(/[^a-z]/g, "").slice(0, 120);
+      if (key.length >= 5) {
+        const t = seen.get(key);
+        if (t && Date.now() - t < 86400000) return send(200, { ok: true });   // same note again: no signal for a spammer
+        seen.set(key, Date.now());
+        if (seen.size > 2000) seen.clear();
+      }
+      const uid = Number.isInteger(b.uid) && b.uid > 0 ? b.uid : null;
+      const sbUrl = process.env.SUPABASE_URL, sbKey = process.env.SUPABASE_SERVICE_KEY;
+      if (uid && sbUrl && sbKey) {
+        try {
+          const lim = LM.make(sbUrl, { apikey: sbKey, Authorization: "Bearer " + sbKey, "Content-Type": "application/json" });
+          const t = await lim.take(uid, "fb", LM.LIMITS.fb.max, LM.LIMITS.fb.window);
+          if (!t.ok) return send(429, { error: "Feedback limit reached (" + LM.LIMITS.fb.max + " per 24 hours). Resets in " + LM.fmtWait(t.resetIn) + "." });
+        } catch (e) { /* limit check down: the IP limit above still holds */ }
+      }
+      // the note is saved here together with the report details the hub adds (time, version, map, active features, last errors...)
+      if (sbUrl && sbKey) {
+        const one = (v, max) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+        const body = one(b.text, 600);
+        if (body.length < 5) return send(400, { error: "Write a bit more (at least 5 characters)" });
+        let ctx = null;
+        if (typeof b.ctx === "string" && !LM.hasLink(b.ctx)) {
+          ctx = b.ctx.replace(/\r/g, "").replace(/[^\x20-\x7E\n\u00A0-\uFFFF]/g, " ").replace(/[<>]/g, " ").split("\n").map((l) => l.replace(/[ \t]+/g, " ").trim().slice(0, 400)).filter((l) => l).slice(0, 20).join("\n").slice(0, 2400) || null;
+        }
+        const name = one(b.name, 40);
+        const row = {
+          kind: b.kind === "bug" || b.kind === "idea" ? b.kind : "other",
+          body,
+          ver: one(b.ver, 80),
+          place: Number.isInteger(b.place) && b.place > 0 ? b.place : null,
+          exec: one(b.exec, 40),
+          device: one(b.device, 20),
+          ctx,
+          name: name || null,
+          uid: uid && name ? uid : null,
+        };
+        try {
+          const r = await fetch(sbUrl.replace(/\/+$/, "") + "/rest/v1/dh_feedback", { method: "POST", headers: { apikey: sbKey, Authorization: "Bearer " + sbKey, "Content-Type": "application/json", Prefer: "return=minimal" }, body: JSON.stringify(row) });
+          if (!r.ok) return send(502, { error: "Could not save" });
+          return send(200, { ok: true });
+        } catch (e) { return send(502, { error: "Could not save" }); }
+      }
+      return core.handler(event);
+    },
+  };
+};
+
+},
+"_msg_core": function (module, exports, require) {
 // DaffzHub Message proxy v14 (Netlify function). v14: owner can switch the whole DaffzHub off (with a reason) and the hub shows a notice. v13: lookup also says whether the player is a DaffzHub user. v12 adds tamper detection (a copy that stays in the game after a kick is flagged and loses the online features until the owner clears it). v11 adds the Staff Panel (admins, kick, block, warn, announcements, appeals, switches, log). v10 adds apush / apull (avatars shared between DaffzHub users of the same server). Supabase URL and service key live ONLY in
 // Netlify environment variables (SUPABASE_URL, SUPABASE_SERVICE_KEY), never in this file or in GitHub.
 // Staff badges: OWNER_KEY (one secret) and ADMIN_KEYS (secrets separated by commas) are also Netlify environment variables.
 // Rooms: s:<JobId> (server), m:<PlaceId> (map), g (global), p:<id>_<id> (private), c:<secret code> (group)
 // Groups: max 5 members, max 3 groups per person. Joining gives a signed token (valid 7 days) that the hub sends with every group request.
 const crypto = require("crypto");
+const LM = require("./_limits");
+const lastBody = new Map();
 const hitsSend = new Map(); // best-effort limits per IP (reset when the function restarts)
 const hitsGet = new Map();
 const hitsPres = new Map();
@@ -97,6 +348,13 @@ function cleanLook(v, depth) {
 
 // ---- v11 staff panel helpers (outside the handler) ----
 const hitsStaff = new Map();
+// auto-off: when too many DaffzHub users are online or too many requests arrive, the whole hub is switched off by itself
+// (flag "hub", by_name "auto") and switched on again when it is calm. A manual switch-off by the owner is never undone by this.
+const AUTO_SOFT = Number(process.env.AUTO_SOFT) || 1500;    // users online (seen in the last 2 minutes): the online list is paused
+const AUTO_USERS = Number(process.env.AUTO_USERS) || 4000;  // users online: the whole hub is paused
+const AUTO_RPM = Number(process.env.AUTO_RPM) || 9000;      // requests per minute that one server instance sees
+const AUTO_HOLD = 5 * 60000;                                // stays off at least 5 minutes
+const autoState = { hits: [], last: 0 };
 const STAFF_FLAGS = ["msg_server", "msg_map", "msg_global", "msg_private", "msg_group", "online", "control", "hub"];
 const KICK_LIMIT = 3;              // admin: kicks per 24 hours
 const WARN_LIMIT = 3;              // warnings that trigger an automatic 1 day block
@@ -160,6 +418,41 @@ exports.handler = async (event) => {
       return r.json();
     };
 
+    const lim = LM.make(base, sb);
+    // runs for every request (at most one check per 20 seconds)
+    // Two levels. Level 1 (AUTO_SOFT users): only "online" (the users list and avatars, the heaviest part) is switched off.
+    // Level 2 (AUTO_USERS users or AUTO_RPM requests): the whole hub is switched off. Each comes back by itself when it is calm.
+    async function autoSet(key, off, reason, now) {
+      await fetch(turl("dh_flags") + "?on_conflict=key", { method: "POST", headers: sbu, body: JSON.stringify({ key, off, by_name: "auto", updated_at: iso(now), reason: off ? reason : null }) });
+      cacheFlags.t = 0; hubReason.t = 0;
+    }
+    async function autoGuard() {
+      const now = Date.now();
+      autoState.hits.push(now);
+      while (autoState.hits.length && now - autoState.hits[0] > 60000) autoState.hits.shift();
+      if (now - autoState.last < 20000) return;
+      autoState.last = now;
+      const pr = await fetch(turl("dh_presence?select=uid&seen_at=gte." + enc(iso(now - 120000))), { headers: Object.assign({ Prefer: "count=exact", Range: "0-0" }, sb) });
+      const cr = pr.headers.get("content-range") || "";
+      const online = Number(cr.split("/")[1]) || 0;
+      const rpm = autoState.hits.length;
+      const rows = await getRows("dh_flags?select=key,off,by_name,updated_at&key=in.(hub,online)");
+      const hubRow = rows.find((x) => x.key === "hub"), onRow = rows.find((x) => x.key === "online");
+      const calm = (row, hold) => row && row.off && row.by_name === "auto" && now - new Date(row.updated_at).getTime() > hold;
+      const hard = online > AUTO_USERS || rpm > AUTO_RPM;
+      const soft = online > AUTO_SOFT;
+      if (hard && !(hubRow && hubRow.off)) {
+        await autoSet("hub", true, "Auto-off: " + (online > AUTO_USERS ? "too many users" : "too many requests") + " right now. DaffzHub turns on again by itself when it is calm.", now);
+      } else if (!hard && calm(hubRow, AUTO_HOLD) && online < AUTO_USERS * 0.7 && rpm < AUTO_RPM * 0.5) {
+        await autoSet("hub", false, null, now);
+      }
+      if (soft && !(onRow && onRow.off)) {
+        await autoSet("online", true, "Auto-off: many users are online, so the online list is paused for a while.", now);
+      } else if (!soft && calm(onRow, AUTO_HOLD) && online < AUTO_SOFT * 0.7) {
+        await autoSet("online", false, null, now);
+      }
+    }
+
     // owner key or a legacy admin key (env) first, then an admin made in the panel (key is stored only as a hash, bound to the user id)
     async function roleOfReq(r) {
       const k = r && r.key;
@@ -212,6 +505,10 @@ exports.handler = async (event) => {
       if (cacheTamper.size > 3000) cacheTamper.clear();
       return v;
     }
+    // DaffzBot speaks in the room: a short notice that everybody in the room can read
+    async function botSay(room, text) {
+      await fetch(url, { method: "POST", headers: Object.assign({ Prefer: "return=minimal" }, sb), body: JSON.stringify({ room, name: "DaffzBot", body: clean(text, 190), uid: null, role: "bot" }) }).catch(() => {});
+    }
     async function slog(role, uid, name, action, tuid, tname, detail) {
       await fetch(turl("dh_stafflog"), { method: "POST", headers: sbm, body: JSON.stringify({
         actor_uid: isUid(uid) ? uid : null, actor_name: clean(name, 40) || null, actor_role: role, action,
@@ -254,13 +551,14 @@ exports.handler = async (event) => {
 
     // every request passes here: blocked people and switched-off features are turned away before anything else happens
     const gateAct = b.action;
+    try { await autoGuard(); } catch (e) { /* the guard must never break a request */ }
     if (gateAct !== "staff" && gateAct !== "stats" && gateAct !== "translate" && gateAct !== "feedback") {
       const grole = typeof b.key === "string" ? await roleOfReq(b) : null;
       if (grole !== "owner") {
         if (isUid(b.uid) && (await activeBan(b.uid))) return send(403, { error: "You are blocked from DaffzHub", banned: true });
         if (isUid(b.uid) && (await isTampered(b.uid))) return send(403, { error: "This DaffzHub copy was modified, so the online features are off for you. Ask the owner to clear it.", tampered: true });
         const off = await flagsOff();
-        if (off.hub) return send(503, { error: "DaffzHub is turned off by the owner", hubOff: true });
+        if (off.hub) return send(503, { error: "DaffzHub is turned off right now", hubOff: true });
         if (gateAct === "send" && off[roomKey(b.room)]) return send(503, { error: "This chat mode is turned off by staff", off: roomKey(b.room) });
         if (gateAct === "pull" && b.rooms && typeof b.rooms === "object") {
           const gone = [];
@@ -285,6 +583,35 @@ exports.handler = async (event) => {
       if (!name || !body) return send(400, { error: "Empty message" });
       const uid = Number.isInteger(b.uid) && b.uid > 0 ? b.uid : null;
       if (GROUP_RE.test(room) && !checkToken(room, uid, b.token)) return send(403, { error: "Not a member of this group" });
+      // nobody can speak as the bot
+      if (LM.normalize(String(b.name || "")).replace(/[^a-z]/g, "").indexOf("daffzbot") >= 0) return send(400, { error: "That name is reserved" });
+      // filter (rude words, selling accounts) and the 24 hour limit. Staff are not checked.
+      let left = null;
+      if (uid && !(await roleOfReq(b))) {
+        const why = LM.filterMessage(body) || LM.spamCheck(body);
+        // the same message again within 30 seconds is not sent (no warning for it)
+        const dk = LM.normalize(body).replace(/[^a-z0-9]/g, "").slice(0, 80);
+        const dl = uid ? lastBody.get(uid) : null;
+        if (!why && dk.length >= 3 && dl && dl.k === dk && Date.now() - dl.t < 30000) return send(400, { error: "Message not sent: same message again.", filtered: true });
+        if (uid && !why) { lastBody.set(uid, { k: dk, t: Date.now() }); if (lastBody.size > 3000) lastBody.clear(); }
+        if (why) {
+          const st = await lim.take(uid, "strike", 1000000, LM.LIMITS.strike.window);
+          if (st.used >= LM.LIMITS.strike.max) {
+            await fetch(turl("dh_bans"), { method: "POST", headers: sbm, body: JSON.stringify({ uid, name, reason: "Automatic: " + LM.LIMITS.strike.max + " blocked messages (" + why + ")", by_name: "auto", by_role: "system", until: iso(Date.now() + LM.STRIKE_BAN_MS) }) });
+            await fetch(turl("dh_usage") + "?uid=eq." + uid + "&feature=eq.strike", { method: "DELETE", headers: sb }).catch(() => {});
+            cacheBan.delete(uid);
+            await botSay(room, name + " was blocked for 2 hours (" + why + ").");
+            await slog("system", uid, name, "autoblock", uid, name, why);
+            return send(403, { error: "You are blocked from DaffzHub for 2 hours (" + why + ")", banned: true });
+          }
+          await botSay(room, name + ": message removed (" + why + "). Warning " + st.used + "/" + LM.LIMITS.strike.max + ".");
+          await slog("system", uid, name, "autofilter", uid, name, why + " | warning " + st.used + "/" + LM.LIMITS.strike.max);
+          return send(400, { error: "Message not sent: " + why + ". Warning " + st.used + "/" + LM.LIMITS.strike.max + ".", filtered: true });
+        }
+        const t = await lim.take(uid, "msg", LM.LIMITS.msg.max, LM.LIMITS.msg.window);
+        if (!t.ok) return send(429, { error: "Message limit reached (" + LM.LIMITS.msg.max + " per 24 hours). Resets in " + LM.fmtWait(t.resetIn) + ".", limit: true });
+        left = t.left;
+      }
       const r = await fetch(url, { method: "POST", headers: Object.assign({ Prefer: "return=minimal" }, sb), body: JSON.stringify({ room, name, body, uid, role: await roleOfReq(b) }) });
       if (!r.ok) return send(502, { error: "Could not save" });
       // now and then delete messages older than 1 day so the table stays small
@@ -292,7 +619,22 @@ exports.handler = async (event) => {
         const cutoff = new Date(Date.now() - 86400000).toISOString();
         fetch(url + "?created_at=lt." + encodeURIComponent(cutoff), { method: "DELETE", headers: sb }).catch(() => {});
       }
-      return send(200, { ok: true });
+      return send(200, { ok: true, left });
+    }
+
+    // usage: what is left (peek), or one use of Control Player on a target player (op "use")
+    if (b.action === "usage") {
+      if (count(hitsGet, ip, 60000) > 60) return send(429, { error: "Too many requests" });
+      if (!isUid(b.uid)) return send(400, { error: "Bad user" });
+      const urole = typeof b.key === "string" ? await roleOfReq(b) : null;
+      if (b.op === "use" && b.feature === "control") {
+        if (urole) return send(200, { ok: true, left: null });
+        if (!isUid(b.target)) return send(400, { error: "Bad target" });
+        const t = await lim.takeTarget(b.uid, "control", b.target, LM.LIMITS.control.max, LM.LIMITS.control.window);
+        if (!t.ok) return send(429, { error: "Control Player limit reached (" + LM.LIMITS.control.max + " players per 24 hours). Resets in " + LM.fmtWait(t.resetIn) + ".", limit: true });
+        return send(200, { ok: true, left: t.left, resetIn: t.resetIn });
+      }
+      return send(200, { usage: await lim.peek(b.uid), staff: !!urole });
     }
 
     // pull: several rooms in ONE request  { rooms: {server:"s:..", map:"m:..."}, after: {server: 12} }
@@ -849,3 +1191,158 @@ exports.handler = async (event) => {
     return send(502, { error: "Upstream error" });
   }
 };
+
+},
+"_slots": function (module, exports, require) {
+// Seat system: the server serves SLOT_MAX players at the same time. Others still use DaffzHub, only the server features wait.
+const crypto = require("crypto");
+const SLOT_MAX = Number(process.env.SLOT_MAX) || 300;
+const SLOT_IDLE = Number(process.env.SLOT_IDLE) || 300;   // seconds without any request = seat is free
+const TOUCH_MS = 20000;
+const RETRY = 60;
+const seat = new Map();      // uid -> { t, ok }
+const staffC = new Map();    // uid -> { t, v }
+let peekC = { t: 0, used: 0 };
+
+const isUid = (v) => Number.isInteger(v) && v > 0;
+function mk() {
+  const base = process.env.SUPABASE_URL, key = process.env.SUPABASE_SERVICE_KEY;
+  if (!base || !key) return null;
+  const root = String(base).replace(/\/+$/, "") + "/rest/v1/";
+  const hd = { apikey: key, Authorization: "Bearer " + key, "Content-Type": "application/json" };
+  return {
+    async rpc(fn, args) {
+      const r = await fetch(root + "rpc/" + fn, { method: "POST", headers: hd, body: JSON.stringify(args) });
+      if (!r.ok) throw new Error("rpc " + fn);
+      return r.json();
+    },
+    async insert(table, row) {
+      await fetch(root + table, { method: "POST", headers: Object.assign({ Prefer: "return=minimal" }, hd), body: JSON.stringify(row) });
+    },
+    async rows(path) {
+      const r = await fetch(root + path, { headers: hd });
+      if (!r.ok) throw new Error("rows");
+      return r.json();
+    },
+  };
+}
+
+async function isStaff(db, uid, k) {
+  if (typeof k !== "string" || k.length < 8 || k.length > 100) return false;
+  const env = [process.env.OWNER_KEY].concat(String(process.env.ADMIN_KEYS || "").split(",")).map((x) => (x || "").trim()).filter((x) => x.length >= 8);
+  if (env.indexOf(k) >= 0) return true;
+  if (!isUid(uid)) return false;
+  const c = staffC.get(uid);
+  let hash;
+  if (c && Date.now() - c.t < 30000) hash = c.v;
+  else {
+    const rows = await db.rows("dh_staff?select=key_hash&status=eq.active&uid=eq." + uid + "&limit=1");
+    hash = rows[0] && rows[0].key_hash ? rows[0].key_hash : null;
+    staffC.set(uid, { t: Date.now(), v: hash });
+    if (staffC.size > 2000) staffC.clear();
+  }
+  const want = crypto.createHash("sha256").update("dh-staff|" + k).digest("hex");
+  return !!hash && hash.length === want.length && crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(want));
+}
+
+// returns null when the request may go on, or { seatFull: true } when this player has no seat
+async function gate(b) {
+  const db = mk();
+  if (!db || !b || !isUid(b.uid)) return null;
+  try {
+    if (await isStaff(db, b.uid, b.key)) return null;
+    const c = seat.get(b.uid);
+    if (c && c.ok && Date.now() - c.t < TOUCH_MS) return null;
+    if (c && !c.ok && Date.now() - c.t < 15000) return { seatFull: true };
+    const r = await db.rpc("dh_slot", { p_uid: b.uid, p_max: SLOT_MAX, p_idle: SLOT_IDLE });
+    seat.set(b.uid, { t: Date.now(), ok: r === "ok" });
+    if (seat.size > 5000) seat.clear();
+    return r === "ok" ? null : { seatFull: true };
+  } catch (e) { return null; }   // a database problem never locks players out
+}
+
+async function spent(uid) {
+  const db = mk();
+  if (!db || !isUid(uid)) return;
+  try { await db.rpc("dh_slot_spent", { p_uid: uid }); } catch (e) { }
+}
+
+async function status(uid) {
+  const db = mk();
+  if (!db) return null;
+  try {
+    const r = await db.rpc("dh_slot_peek", { p_uid: isUid(uid) ? uid : 0, p_idle: SLOT_IDLE });
+    const used = Number(r && r.used) || 0;
+    const mine = !!(r && r.mine);
+    const state = used >= SLOT_MAX ? "full" : used >= SLOT_MAX * 0.8 ? "busy" : "normal";
+    return { state, mine, waiting: state === "full" && !mine, used, max: SLOT_MAX };
+  } catch (e) { return null; }
+}
+
+// a copy that is not the official file is only written to the staff log, nobody is blocked
+const copyC = new Map();
+async function flagCopy(b) {
+  try {
+    if (!b || !isUid(b.uid) || Number(b.v) < 2 || b.official === true || !(Number(b.up) > 120)) return;
+    const t = copyC.get(b.uid);
+    if (t && Date.now() - t < 6 * 3600000) return;
+    copyC.set(b.uid, Date.now());
+    if (copyC.size > 3000) copyC.clear();
+    const db = mk();
+    if (!db || (await isStaff(db, b.uid, b.key))) return;
+    await db.insert("dh_stafflog", { actor_role: "auto", actor_name: "server", action: "copy", target_uid: b.uid, detail: "not the official DaffzHub file (version " + String(b.v).slice(0, 10) + ")" });
+  } catch (e) { }
+}
+
+const FULL_MSG = "The DaffzHub server is full right now. Everything else in DaffzHub still works. Your turn comes when a seat frees up.";
+module.exports = { gate, spent, status, flagCopy, SLOT_MAX, RETRY, FULL_MSG };
+
+},
+};
+const __cache = {};
+function __load(k) {
+  if (__cache[k]) return __cache[k].exports;
+  const m = { exports: {} };
+  __cache[k] = m;
+  __mods[k](m, m.exports, __mkreq());
+  return m.exports;
+}
+function __mkreq() {
+  return function (n) {
+    if (n.startsWith("./")) return __load(n.replace(/^\.\/(lib\/)?/, "").replace(/\.js$/, ""));
+    return require(n);
+  };
+}
+(function (module, exports, require) {
+const core = require("./lib/_guard")(require("./lib/_msg_core"));
+const S = require("./lib/_slots");
+const FREE = { staff: 1, stats: 1, translate: 1, feedback: 1 };
+const out = (code, o) => ({ statusCode: code, headers: { "Content-Type": "application/json" }, body: JSON.stringify(o) });
+
+exports.handler = (({
+  handler: async (event) => {
+    let b = null;
+    try { b = JSON.parse(event.body || "{}"); } catch (e) { }
+    const act = b && typeof b.action === "string" ? b.action : "";
+    if (b && !FREE[act]) {
+      const g = await S.gate(b);
+      if (g) return out(503, { error: S.FULL_MSG, seatFull: true, retryIn: S.RETRY });
+    }
+    const r = await core.handler(event);
+    try {
+      if (b && act === "send" && r.statusCode === 200) {
+        const j = JSON.parse(r.body);
+        if (j && j.left === 0) await S.spent(b.uid);
+      }
+      if (b && act === "staff" && b.op === "poll" && r.statusCode === 200) {
+        await S.flagCopy(b);
+        const j = JSON.parse(r.body);
+        j.server = await S.status(b.uid);
+        return Object.assign({}, r, { body: JSON.stringify(j) });
+      }
+    } catch (e) { }
+    return r;
+  },
+}).handler);
+
+})(module, exports, __mkreq());
