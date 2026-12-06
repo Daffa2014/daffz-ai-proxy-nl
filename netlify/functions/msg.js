@@ -10,7 +10,8 @@ const LIMITS = {
   chat: { max: 20, window: 86400 },       // ChatBot messages per 24 hours (base; tightened when the server is busy)
   strike: { max: 4, window: 172800 },     // 4 filter violations = 24 hour block
   strike2: { max: 8 },                    // 8 violations = 48 hour block, then the count is reset
-  report: { max: 5, window: 86400 },     // reports per user per 24 hours
+  report: { max: 5, window: 86400 },
+invite: { max: 7, window: 3600 },       // invites (Group or Private) per user per hour     // reports per user per 24 hours
 fb: { max: 3, window: 86400 },          // feedback notes per user per 24 hours
   chatIp: { max: 60, window: 86400 },     // ChatBot messages per network (IP) per 24 hours, shared by everyone behind it
   chatYoung: 5,                           // ChatBot messages per 24 hours for an account younger than YOUNG_DAYS
@@ -112,6 +113,7 @@ function make(base, sb) {
       return { ok: !!r.ok, used: r.used, left: Math.max(0, max - r.used), resetIn: r.reset_in };
     },
     async dayInc(feature) { return rpc("dh_day_inc", { p_feature: feature }); },
+async histNote(n) { return rpc("dh_hist_note", { p_online: n }); },
     async dayGet(feature) {
       const d = new Date().toISOString().slice(0, 10);
       const r = await fetch(root + "dh_usage_day?select=count&day=eq." + d + "&feature=eq." + encodeURIComponent(feature) + "&limit=1", { headers: sb });
@@ -888,7 +890,19 @@ exports.handler = async (event) => {
       });
       if (!up.ok) return send(502, { error: "Could not save" });
       if (b.boot === true) { try { await lim.dayInc("exec"); } catch (e) { /* counting must never break the ping */ } }
-      if (statsCache.data && now - statsCache.t < 20000) return send(200, statsCache.data);
+      // invites waiting for this person (and answers to the ones he sent) ride on the stats answer, so they cost no extra request
+      const withInv = async (d) => {
+        if (!(b.inv === true && isUid(b.uid))) return d;
+        try {
+          const fresh = enc(iso(now - 600000));
+          const rows = await getRows("dh_invites?select=id,from_uid,from_name,to_uid,to_name,kind,code,status&created_at=gte." + fresh + "&or=(and(to_uid.eq." + b.uid + ",status.eq.pending),and(from_uid.eq." + b.uid + ",status.eq.accepted,seen.eq.false))&order=id.asc&limit=8");
+          const incoming = rows.filter((r) => r.to_uid === b.uid && r.status === "pending").map((r) => ({ id: r.id, uid: r.from_uid, name: r.from_name, kind: r.kind, code: r.kind === "group" ? r.code : undefined }));
+          const accepted = rows.filter((r) => r.from_uid === b.uid && r.status === "accepted").map((r) => ({ id: r.id, uid: r.to_uid, name: r.to_name, kind: r.kind }));
+          if (accepted.length) await fetch(turl("dh_invites") + "?id=in.(" + accepted.map((x) => x.id).join(",") + ")", { method: "PATCH", headers: sbm, body: JSON.stringify({ seen: true }) });
+          return Object.assign({}, d, { invites: { incoming, accepted } });
+        } catch (e) { return d; }
+      };
+      if (statsCache.data && now - statsCache.t < 20000) return send(200, await withInv(statsCache.data));
       const countSince = async (ms) => {
         const q = ms > 0 ? "&last_seen=gte." + encodeURIComponent(new Date(now - ms).toISOString()) : "";
         const r = await fetch(uurl + "?select=id" + q, { method: "HEAD", headers: Object.assign({}, sb, { Prefer: "count=exact" }) });
@@ -897,11 +911,12 @@ exports.handler = async (event) => {
       };
       const [online, day, week, month, total] = await Promise.all([countSince(120000), countSince(86400000), countSince(7 * 86400000), countSince(30 * 86400000), countSince(0)]);
       statsCache = { t: now, data: { online, day, week, month, total } };
+      lim.histNote(online).catch(() => {});   // hourly history for the Monitor chart
       if (Math.random() < 0.02) {
         const old = new Date(now - 90 * 86400000).toISOString();
         fetch(uurl + "?last_seen=lt." + encodeURIComponent(old), { method: "DELETE", headers: sb }).catch(() => {});
       }
-      return send(200, statsCache.data);
+      return send(200, await withInv(statsCache.data));
     }
 
 
@@ -1014,6 +1029,35 @@ exports.handler = async (event) => {
           room: clean(b.room, 40) || null, body: clean(b.body, 200) || null, reason }) });
         if (!ins.ok) return send(502, { error: "Could not save" });
         return send(200, { ok: true, left: t.left });
+      }
+
+      // ---- invites: ask one DaffzHub user to a Private chat or to your Group (7 per hour). The other person must accept. ----
+      if (op === "isend") {
+        if (!uid) return send(400, { error: "Bad user" });
+        const tuid = isUid(b.target) ? b.target : null;
+        if (!tuid || tuid === uid) return send(400, { error: "Bad target" });
+        const kind = b.kind === "group" || b.kind === "private" ? b.kind : null;
+        if (!kind) return send(400, { error: "Bad invite" });
+        const code = kind === "group" ? String(b.code || "") : null;
+        if (kind === "group" && !/^[A-Za-z0-9]{10,16}$/.test(code)) return send(400, { error: "Bad group code" });
+        const dup = await getRows("dh_invites?select=id&from_uid=eq." + uid + "&to_uid=eq." + tuid + "&kind=eq." + kind + "&status=eq.pending&created_at=gte." + enc(iso(Date.now() - 600000)) + "&limit=1");
+        if (dup[0]) return send(409, { error: "You already invited this person. Wait for the answer.", limit: true });
+        const t = await lim.take(uid, "invite", LM.LIMITS.invite.max, LM.LIMITS.invite.window);
+        if (!t.ok) return send(429, { error: "You can send " + LM.LIMITS.invite.max + " invites per hour. Try again in " + LM.fmtWait(t.resetIn) + ".", limit: true, left: 0, resetIn: t.resetIn });
+        const ins = await fetch(turl("dh_invites"), { method: "POST", headers: sbm, body: JSON.stringify({ from_uid: uid, from_name: myName || null, to_uid: tuid, to_name: tname || null, kind, code }) });
+        if (!ins.ok) return send(502, { error: "Could not save" });
+        if (Math.random() < 0.05) fetch(turl("dh_invites") + "?created_at=lt." + enc(iso(Date.now() - 86400000)), { method: "DELETE", headers: sbm }).catch(() => {});
+        return send(200, { ok: true, left: t.left });
+      }
+      if (op === "iresp") {
+        if (!uid) return send(400, { error: "Bad user" });
+        const id = Number.isInteger(b.id) && b.id > 0 ? b.id : null;
+        if (!id) return send(400, { error: "Bad invite" });
+        const r = (await getRows("dh_invites?select=id,from_uid,from_name,kind,code,status,created_at&id=eq." + id + "&to_uid=eq." + uid + "&limit=1"))[0];
+        if (!r || r.status !== "pending" || Date.parse(r.created_at) < Date.now() - 600000) return send(410, { error: "This invite is no longer valid." });
+        const up = await fetch(turl("dh_invites") + "?id=eq." + id, { method: "PATCH", headers: sbm, body: JSON.stringify({ status: b.accept === true ? "accepted" : "declined" }) });
+        if (!up.ok) return send(502, { error: "Could not save" });
+        return send(200, { ok: true, kind: r.kind, uid: r.from_uid, name: r.from_name, code: r.kind === "group" ? r.code : undefined });
       }
 
       // ---- tickets: a person writes to the staff (one open ticket each, 60 seconds between messages, 300 letters) ----
