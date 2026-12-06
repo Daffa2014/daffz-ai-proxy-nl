@@ -4,16 +4,19 @@ const __mods = {
 // DaffzHub limits (shared by msg and chat). Counts live in Supabase (dh_usage, dh_usage_day), never on the phone.
 // Needs the SQL functions dh_take, dh_take_target and dh_day_inc (service key only).
 const LIMITS = {
-  msg: { max: 80, window: 86400 },        // messages per 24 hours
+  msg: { max: 65, window: 86400 },        // messages per 24 hours, ONE total for all rooms
   control: { max: 2, window: 86400 },     // different players you may control per 24 hours
+  controlGap: { max: 1, window: 45 },     // cooldown: one Control Player start per 45 seconds
   chat: { max: 20, window: 86400 },       // ChatBot messages per 24 hours (base; tightened when the server is busy)
-  strike: { max: 4, window: 86400 },      // 4 filter violations in 24 hours = 2 hour block
+  strike: { max: 4, window: 172800 },     // 4 filter violations = 24 hour block
+  strike2: { max: 8 },                    // 8 violations = 48 hour block, then the count is reset
   fb: { max: 3, window: 86400 },          // feedback notes per user per 24 hours
   chatIp: { max: 60, window: 86400 },     // ChatBot messages per network (IP) per 24 hours, shared by everyone behind it
   chatYoung: 5,                           // ChatBot messages per 24 hours for an account younger than YOUNG_DAYS
 };
 const YOUNG_DAYS = 30;
-const STRIKE_BAN_MS = 2 * 3600000;
+const STRIKE_BAN_MS = 24 * 3600000;
+const STRIKE_BAN2_MS = 48 * 3600000;
 const CHAT_DAY_MAX = Number(process.env.CHAT_DAY_MAX) || 1000;   // whole-server ChatBot messages per day (set it to about 80% of your Gemini quota)
 
 function fmtWait(sec) {
@@ -166,7 +169,7 @@ function chatTier(dayCount) {
   return { off: false, max: LIMITS.chat.max };
 }
 
-module.exports = { LIMITS, STRIKE_BAN_MS, CHAT_DAY_MAX, YOUNG_DAYS, fmtWait, filterMessage, spamCheck, hasLink, normalize, make, chatTier, ipKey, isYoung };
+module.exports = { LIMITS, STRIKE_BAN_MS, STRIKE_BAN2_MS, CHAT_DAY_MAX, YOUNG_DAYS, fmtWait, filterMessage, spamCheck, hasLink, normalize, make, chatTier, ipKey, isYoung };
 
 },
 "_guard": function (module, exports, require) {
@@ -348,6 +351,7 @@ function cleanLook(v, depth) {
 
 // ---- v11 staff panel helpers (outside the handler) ----
 const hitsStaff = new Map();
+const hitsTicket = new Map();
 // auto-off: when too many DaffzHub users are online or too many requests arrive, the whole hub is switched off by itself
 // (flag "hub", by_name "auto") and switched on again when it is calm. A manual switch-off by the owner is never undone by this.
 const AUTO_SOFT = Number(process.env.AUTO_SOFT) || 1500;    // users online (seen in the last 2 minutes): the online list is paused
@@ -597,12 +601,14 @@ exports.handler = async (event) => {
         if (why) {
           const st = await lim.take(uid, "strike", 1000000, LM.LIMITS.strike.window);
           if (st.used >= LM.LIMITS.strike.max) {
-            await fetch(turl("dh_bans"), { method: "POST", headers: sbm, body: JSON.stringify({ uid, name, reason: "Automatic: " + LM.LIMITS.strike.max + " blocked messages (" + why + ")", by_name: "auto", by_role: "system", until: iso(Date.now() + LM.STRIKE_BAN_MS) }) });
-            await fetch(turl("dh_usage") + "?uid=eq." + uid + "&feature=eq.strike", { method: "DELETE", headers: sb }).catch(() => {});
+            const big = st.used >= LM.LIMITS.strike2.max;
+            const banHours = big ? 48 : 24;
+            await fetch(turl("dh_bans"), { method: "POST", headers: sbm, body: JSON.stringify({ uid, name, reason: "Automatic: " + st.used + " blocked messages (" + why + ")", by_name: "auto", by_role: "system", until: iso(Date.now() + (big ? LM.STRIKE_BAN2_MS : LM.STRIKE_BAN_MS)) }) });
+            if (big) await fetch(turl("dh_usage") + "?uid=eq." + uid + "&feature=eq.strike", { method: "DELETE", headers: sb }).catch(() => {});
             cacheBan.delete(uid);
-            await botSay(room, name + " was blocked for 2 hours (" + why + ").");
+            await botSay(room, name + " was blocked for " + banHours + " hours (" + why + ").");
             await slog("system", uid, name, "autoblock", uid, name, why);
-            return send(403, { error: "You are blocked from DaffzHub for 2 hours (" + why + ")", banned: true });
+            return send(403, { error: "You are blocked from DaffzHub for " + banHours + " hours (" + why + ")", banned: true });
           }
           await botSay(room, name + ": message removed (" + why + "). Warning " + st.used + "/" + LM.LIMITS.strike.max + ".");
           await slog("system", uid, name, "autofilter", uid, name, why + " | warning " + st.used + "/" + LM.LIMITS.strike.max);
@@ -630,6 +636,8 @@ exports.handler = async (event) => {
       if (b.op === "use" && b.feature === "control") {
         if (urole) return send(200, { ok: true, left: null });
         if (!isUid(b.target)) return send(400, { error: "Bad target" });
+        const gap = await lim.take(b.uid, "controlgap", LM.LIMITS.controlGap.max, LM.LIMITS.controlGap.window);
+        if (!gap.ok) return send(429, { error: "Wait 45 seconds before controlling another player.", limit: true });
         const t = await lim.takeTarget(b.uid, "control", b.target, LM.LIMITS.control.max, LM.LIMITS.control.window);
         if (!t.ok) return send(429, { error: "Control Player limit reached (" + LM.LIMITS.control.max + " players per 24 hours). Resets in " + LM.fmtWait(t.resetIn) + ".", limit: true });
         return send(200, { ok: true, left: t.left, resetIn: t.resetIn });
@@ -952,6 +960,7 @@ exports.handler = async (event) => {
         const inv = await getRows("dh_staff?select=invited_by,expires_at&status=eq.invited&uid=eq." + uid + "&expires_at=gt." + enc(iso(Date.now())) + "&limit=1");
         if (inv[0]) out.invite = { from: inv[0].invited_by, exp: inv[0].expires_at };
         if (role === "admin") { const kq = await kickQuota(uid); out.kickLeft = kq.left; out.kickNext = kq.next; }
+        if (role) { try { out.tickets = (await getRows("dh_tickets?select=id&status=eq.open&limit=50")).length; } catch (e) { } }
         return send(200, out);
       }
 
@@ -984,6 +993,43 @@ exports.handler = async (event) => {
         cacheBan.delete(uid);
         await slog("user", uid, myName, "appeal", uid, myName, text);
         return send(200, { ok: true });
+      }
+
+      // ---- tickets: a person writes to the staff (one open ticket each, 60 seconds between messages, 300 letters) ----
+      if (op === "tsend" || op === "tmine" || op === "tcloseme") {
+        if (!uid) return send(400, { error: "Bad user" });
+        const last = (await getRows("dh_tickets?select=id,status,created_at&uid=eq." + uid + "&order=id.desc&limit=1"))[0] || null;
+        const cur = last && (last.status === "open" || Date.now() - Date.parse(last.created_at) < 7 * 86400000) ? last : null;
+        const msgsOf = async (id) => (await getRows("dh_ticket_msgs?select=id,from_staff,author,body,created_at&ticket_id=eq." + id + "&order=id.asc&limit=60"))
+          .map((m) => ({ id: m.id, staff: m.from_staff, by: m.author, text: m.body, at: m.created_at }));
+        if (op === "tmine") {
+          if (!cur) return send(200, { ticket: null, msgs: [] });
+          return send(200, { ticket: { id: cur.id, status: cur.status }, msgs: await msgsOf(cur.id) });
+        }
+        if (op === "tcloseme") {
+          if (!last || last.status !== "open") return send(404, { error: "No open ticket" });
+          await fetch(turl("dh_tickets") + "?id=eq." + last.id, { method: "PATCH", headers: sbm, body: JSON.stringify({ status: "closed", closed_by: myName || "user", updated_at: iso(Date.now()) }) });
+          return send(200, { ok: true });
+        }
+        const text = clean(b.text, 300);
+        if (text.length < 2) return send(400, { error: "Write a bit more" });
+        let tid = last && last.status === "open" ? last.id : null;
+        if (tid) {
+          const mine = await getRows("dh_ticket_msgs?select=created_at&ticket_id=eq." + tid + "&from_staff=eq.false&order=id.desc&limit=40");
+          if (mine.length >= 40) return send(429, { error: "This ticket is full. Close it and open a new one." });
+          if (mine[0] && Date.now() - Date.parse(mine[0].created_at) < 60000) return send(429, { error: "Wait 60 seconds between messages" });
+        } else {
+          if (count(hitsTicket, ip, 600000) > 5) return send(429, { error: "Too many tickets. Try again later." });
+          const r = await fetch(turl("dh_tickets"), { method: "POST", headers: sbr, body: JSON.stringify({ uid, name: myName || null }) });
+          if (!r.ok) return send(502, { error: "Could not save" });
+          const j = await r.json();
+          tid = j && j[0] ? j[0].id : null;
+          if (!tid) return send(502, { error: "Could not save" });
+        }
+        const ins = await fetch(turl("dh_ticket_msgs"), { method: "POST", headers: sbm, body: JSON.stringify({ ticket_id: tid, from_staff: false, author: myName || null, body: text }) });
+        if (!ins.ok) return send(502, { error: "Could not save" });
+        await fetch(turl("dh_tickets") + "?id=eq." + tid, { method: "PATCH", headers: sbm, body: JSON.stringify({ updated_at: iso(Date.now()) }) }).catch(() => {});
+        return send(200, { ok: true, id: tid });
       }
 
       // ---- everything below needs owner or admin ----
@@ -1121,6 +1167,40 @@ exports.handler = async (event) => {
       }
 
       // ---- owner only ----
+      if (op === "tlist") {
+        const ts = await getRows("dh_tickets?select=id,uid,name,created_at,updated_at&status=eq.open&order=updated_at.asc&limit=30");
+        const last = {};
+        if (ts.length) {
+          const ms = await getRows("dh_ticket_msgs?select=ticket_id,from_staff,body&ticket_id=in.(" + ts.map((t) => t.id).join(",") + ")&order=id.desc&limit=300");
+          for (const m of ms) if (!last[m.ticket_id]) last[m.ticket_id] = { staff: m.from_staff, text: m.body };
+        }
+        return send(200, { tickets: ts.map((t) => ({ id: t.id, uid: t.uid, name: t.name, at: t.updated_at, last: last[t.id] || null })) });
+      }
+      if (op === "tget") {
+        const id = Number.isInteger(b.id) && b.id > 0 ? b.id : null;
+        if (!id) return send(400, { error: "Bad ticket" });
+        const msgs = await getRows("dh_ticket_msgs?select=id,from_staff,author,body,created_at&ticket_id=eq." + id + "&order=id.asc&limit=60");
+        return send(200, { msgs: msgs.map((m) => ({ id: m.id, staff: m.from_staff, by: m.author, text: m.body, at: m.created_at })) });
+      }
+      if (op === "treply" || op === "tclose") {
+        const id = Number.isInteger(b.id) && b.id > 0 ? b.id : null;
+        if (!id) return send(400, { error: "Bad ticket" });
+        const t = (await getRows("dh_tickets?select=id,uid,name,status&id=eq." + id + "&limit=1"))[0];
+        if (!t) return send(404, { error: "Ticket not found" });
+        if (op === "tclose") {
+          await fetch(turl("dh_tickets") + "?id=eq." + id, { method: "PATCH", headers: sbm, body: JSON.stringify({ status: "closed", closed_by: actor.name, updated_at: iso(Date.now()) }) });
+          await slog(role, uid, actor.name, "ticket_close", t.uid, t.name, "");
+          return send(200, { ok: true });
+        }
+        if (t.status !== "open") return send(409, { error: "This ticket is closed" });
+        const text = clean(b.text, 300);
+        if (text.length < 1) return send(400, { error: "Write something" });
+        const ins = await fetch(turl("dh_ticket_msgs"), { method: "POST", headers: sbm, body: JSON.stringify({ ticket_id: id, from_staff: true, author: actor.name + (role === "owner" ? " (Owner)" : " (Admin)"), body: text }) });
+        if (!ins.ok) return send(502, { error: "Could not save" });
+        await fetch(turl("dh_tickets") + "?id=eq." + id, { method: "PATCH", headers: sbm, body: JSON.stringify({ updated_at: iso(Date.now()) }) }).catch(() => {});
+        await slog(role, uid, actor.name, "ticket_reply", t.uid, t.name, text);
+        return send(200, { ok: true });
+      }
       if (!isOwner) return deny("Only the owner can do this");
 
       if (op === "flag") {
@@ -1317,6 +1397,8 @@ function __mkreq() {
 const core = require("./lib/_guard")(require("./lib/_msg_core"));
 const S = require("./lib/_slots");
 const FREE = { staff: 1, stats: 1, translate: 1, feedback: 1 };
+// LITE: this server is only the last backup. It answers the basics only (seat, send, pull, usage, staff, groups).
+const LITE = { send: 1, pull: 1, usage: 1, staff: 1, gjoin: 1, gleave: 1, gmembers: 1 };
 const out = (code, o) => ({ statusCode: code, headers: { "Content-Type": "application/json" }, body: JSON.stringify(o) });
 
 exports.handler = (({
@@ -1324,6 +1406,7 @@ exports.handler = (({
     let b = null;
     try { b = JSON.parse(event.body || "{}"); } catch (e) { }
     const act = b && typeof b.action === "string" ? b.action : "";
+    if (b && !LITE[act]) return out(503, { error: "Backup server: this feature is paused for now", lite: true });
     if (b && !FREE[act]) {
       const g = await S.gate(b);
       if (g) return out(503, { error: S.FULL_MSG, seatFull: true, retryIn: S.RETRY });
