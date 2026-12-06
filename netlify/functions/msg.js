@@ -10,7 +10,8 @@ const LIMITS = {
   chat: { max: 20, window: 86400 },       // ChatBot messages per 24 hours (base; tightened when the server is busy)
   strike: { max: 4, window: 172800 },     // 4 filter violations = 24 hour block
   strike2: { max: 8 },                    // 8 violations = 48 hour block, then the count is reset
-  fb: { max: 3, window: 86400 },          // feedback notes per user per 24 hours
+  report: { max: 5, window: 86400 },     // reports per user per 24 hours
+fb: { max: 3, window: 86400 },          // feedback notes per user per 24 hours
   chatIp: { max: 60, window: 86400 },     // ChatBot messages per network (IP) per 24 hours, shared by everyone behind it
   chatYoung: 5,                           // ChatBot messages per 24 hours for an account younger than YOUNG_DAYS
 };
@@ -359,7 +360,7 @@ const AUTO_USERS = Number(process.env.AUTO_USERS) || 4000;  // users online: the
 const AUTO_RPM = Number(process.env.AUTO_RPM) || 9000;      // requests per minute that one server instance sees
 const AUTO_HOLD = 5 * 60000;                                // stays off at least 5 minutes
 const autoState = { hits: [], last: 0 };
-const STAFF_FLAGS = ["msg_server", "msg_map", "msg_global", "msg_private", "msg_group", "online", "control", "hub"];
+const STAFF_FLAGS = ["msg_server", "msg_map", "msg_global", "msg_private", "msg_group", "online", "control", "hub", "server"];
 const KICK_LIMIT = 3;              // admin: kicks per 24 hours
 const WARN_LIMIT = 3;              // warnings that trigger an automatic 1 day block
 const INVITE_MS = 10 * 60000;
@@ -440,15 +441,15 @@ exports.handler = async (event) => {
       const cr = pr.headers.get("content-range") || "";
       const online = Number(cr.split("/")[1]) || 0;
       const rpm = autoState.hits.length;
-      const rows = await getRows("dh_flags?select=key,off,by_name,updated_at&key=in.(hub,online)");
-      const hubRow = rows.find((x) => x.key === "hub"), onRow = rows.find((x) => x.key === "online");
+      const rows = await getRows("dh_flags?select=key,off,by_name,updated_at&key=in.(server,online)");
+      const hubRow = rows.find((x) => x.key === "server"), onRow = rows.find((x) => x.key === "online");
       const calm = (row, hold) => row && row.off && row.by_name === "auto" && now - new Date(row.updated_at).getTime() > hold;
       const hard = online > AUTO_USERS || rpm > AUTO_RPM;
       const soft = online > AUTO_SOFT;
       if (hard && !(hubRow && hubRow.off)) {
-        await autoSet("hub", true, "Auto-off: " + (online > AUTO_USERS ? "too many users" : "too many requests") + " right now. DaffzHub turns on again by itself when it is calm.", now);
+        await autoSet("server", true, "Server features paused: " + (online > AUTO_USERS ? "too many users" : "too many requests") + " right now. Everything else in DaffzHub keeps working, and the server features come back by themselves when it is calm.", now);
       } else if (!hard && calm(hubRow, AUTO_HOLD) && online < AUTO_USERS * 0.7 && rpm < AUTO_RPM * 0.5) {
-        await autoSet("hub", false, null, now);
+        await autoSet("server", false, null, now);
       }
       if (soft && !(onRow && onRow.off)) {
         await autoSet("online", true, "Auto-off: many users are online, so the online list is paused for a while.", now);
@@ -563,6 +564,7 @@ exports.handler = async (event) => {
         if (isUid(b.uid) && (await isTampered(b.uid))) return send(403, { error: "This DaffzHub copy was modified, so the online features are off for you. Ask the owner to clear it.", tampered: true });
         const off = await flagsOff();
         if (off.hub) return send(503, { error: "DaffzHub is turned off right now", hubOff: true });
+    if (off.server) return send(503, { error: "Server features are paused for a while. Everything else in DaffzHub keeps working.", serverOff: true });
         if (gateAct === "send" && off[roomKey(b.room)]) return send(503, { error: "This chat mode is turned off by staff", off: roomKey(b.room) });
         if (gateAct === "pull" && b.rooms && typeof b.rooms === "object") {
           const gone = [];
@@ -885,6 +887,7 @@ exports.handler = async (event) => {
         body: JSON.stringify({ id: b.id, last_seen: new Date(now).toISOString() }),
       });
       if (!up.ok) return send(502, { error: "Could not save" });
+      if (b.boot === true) { try { await lim.dayInc("exec"); } catch (e) { /* counting must never break the ping */ } }
       if (statsCache.data && now - statsCache.t < 20000) return send(200, statsCache.data);
       const countSince = async (ms) => {
         const q = ms > 0 ? "&last_seen=gte." + encodeURIComponent(new Date(now - ms).toISOString()) : "";
@@ -993,6 +996,24 @@ exports.handler = async (event) => {
         cacheBan.delete(uid);
         await slog("user", uid, myName, "appeal", uid, myName, text);
         return send(200, { ok: true });
+      }
+
+      // ---- report: a person reports a message (5 per 24 hours, one report per sender and target at a time) ----
+      if (op === "rsend") {
+        if (!uid) return send(400, { error: "Bad user" });
+        const tuid = isUid(b.target) ? b.target : null;
+        if (!tuid) return send(400, { error: "Bad target" });
+        if (tuid === uid) return send(400, { error: "You cannot report yourself" });
+        const reason = ["spam", "rude", "selling", "scam", "other"].indexOf(b.reason) >= 0 ? b.reason : "other";
+        const dup = await getRows("dh_reports?select=id&reporter_uid=eq." + uid + "&target_uid=eq." + tuid + "&status=eq.open&limit=1");
+        if (dup[0]) return send(409, { error: "You already reported this person. Staff will look at it.", limit: true });
+        const t = await lim.take(uid, "report", LM.LIMITS.report.max, LM.LIMITS.report.window);
+        if (!t.ok) return send(429, { error: "You can send " + LM.LIMITS.report.max + " reports per 24 hours. Try again in " + LM.fmtWait(t.resetIn) + ".", limit: true, left: 0, resetIn: t.resetIn });
+        const ins = await fetch(turl("dh_reports"), { method: "POST", headers: sbm, body: JSON.stringify({
+          reporter_uid: uid, reporter_name: myName || null, target_uid: tuid, target_name: tname || null,
+          room: clean(b.room, 40) || null, body: clean(b.body, 200) || null, reason }) });
+        if (!ins.ok) return send(502, { error: "Could not save" });
+        return send(200, { ok: true, left: t.left });
       }
 
       // ---- tickets: a person writes to the staff (one open ticket each, 60 seconds between messages, 300 letters) ----
@@ -1199,6 +1220,26 @@ exports.handler = async (event) => {
         if (!ins.ok) return send(502, { error: "Could not save" });
         await fetch(turl("dh_tickets") + "?id=eq." + id, { method: "PATCH", headers: sbm, body: JSON.stringify({ updated_at: iso(Date.now()) }) }).catch(() => {});
         await slog(role, uid, actor.name, "ticket_reply", t.uid, t.name, text);
+        return send(200, { ok: true });
+      }
+      // ---- report queue (Owner and Admin): grouped by the reported person, reports older than 7 days are deleted ----
+      if (op === "rlist") {
+        if (Math.random() < 0.2) fetch(turl("dh_reports") + "?created_at=lt." + enc(iso(Date.now() - 7 * 86400000)), { method: "DELETE", headers: sbm }).catch(() => {});
+        const rows = await getRows("dh_reports?select=id,reporter_name,target_uid,target_name,room,body,reason,created_at&status=eq.open&created_at=gt." + enc(iso(Date.now() - 7 * 86400000)) + "&order=id.desc&limit=200");
+        const by = new Map();
+        for (const r of rows) {
+          let g = by.get(r.target_uid);
+          if (!g) { g = { uid: r.target_uid, name: r.target_name, count: 0, last: r.created_at, items: [] }; by.set(r.target_uid, g); }
+          g.count++;
+          if (g.items.length < 5) g.items.push({ by: r.reporter_name, reason: r.reason, text: r.body, room: r.room, at: r.created_at });
+        }
+        return send(200, { reports: Array.from(by.values()).sort((x, y) => y.count - x.count || Date.parse(y.last) - Date.parse(x.last)).slice(0, 40) });
+      }
+      if (op === "rdone") {
+        if (!target) return send(400, { error: "Bad target" });
+        const up = await fetch(turl("dh_reports") + "?target_uid=eq." + target + "&status=eq.open", { method: "PATCH", headers: sbm, body: JSON.stringify({ status: b.accept === true ? "actioned" : "dismissed", done_by: actor.name, done_at: iso(Date.now()) }) });
+        if (!up.ok) return send(502, { error: "Could not save" });
+        await slog(role, uid, actor.name, "report_done", target, tname, b.accept === true ? "action taken" : "dismissed");
         return send(200, { ok: true });
       }
       if (!isOwner) return deny("Only the owner can do this");
