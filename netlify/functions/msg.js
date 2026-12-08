@@ -394,13 +394,15 @@ exports.handler = async (event) => {
   const url = base.replace(/\/+$/, "") + "/rest/v1/dh_messages";
   const purl = base.replace(/\/+$/, "") + "/rest/v1/dh_presence";
   const uurl = base.replace(/\/+$/, "") + "/rest/v1/dh_users";
+  const kurl = base.replace(/\/+$/, "") + "/rest/v1/dh_known";
+  const knownT = new Map();   // uid -> last time we wrote it (a write at most every 5 minutes per person)
   const gurl = base.replace(/\/+$/, "") + "/rest/v1/dh_group_members";
   const furl = base.replace(/\/+$/, "") + "/rest/v1/dh_feedback";
   const aurl = base.replace(/\/+$/, "") + "/rest/v1/dh_avatars";
 
   // read the newest messages of one room (after = last id the client already has)
   async function readRoom(room, after) {
-    let q = url + "?select=id,name,body,uid,role,created_at&room=eq." + encodeURIComponent(room);
+    let q = url + "?select=id,name,body,uid,role,created_at,reply_to,reply_snip,kind,del_by,del_role&room=eq." + encodeURIComponent(room);
     if (after === null) q += "&order=id.desc&limit=30";
     else q += "&id=gt." + after + "&order=id.asc&limit=50";
     const r = await fetch(q, { headers: sb });
@@ -410,6 +412,20 @@ exports.handler = async (event) => {
     return rows;
   }
   const afterOf = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
+  // the Group Admin = the oldest member of the group (the person who made it). Cached for 5 minutes.
+  const gadminCache = new Map();
+  async function groupAdminOf(room) {
+    const c = gadminCache.get(room);
+    if (c && Date.now() - c.t < 300000) return c.uid;
+    let uid = null;
+    try {
+      const r = await fetch(gurl + "?select=uid&room=eq." + encodeURIComponent(room) + "&order=joined_at.asc&limit=1", { headers: sb });
+      if (r.ok) { const rows = await r.json(); uid = rows[0] && Number.isInteger(rows[0].uid) ? rows[0].uid : null; }
+    } catch (e) { /* none */ }
+    gadminCache.set(room, { t: Date.now(), uid });
+    if (gadminCache.size > 500) gadminCache.clear();
+    return uid;
+  }
 
   try {
     // ================= v11: staff panel =================
@@ -591,6 +607,25 @@ exports.handler = async (event) => {
       if (!name || !body) return send(400, { error: "Empty message" });
       const uid = Number.isInteger(b.uid) && b.uid > 0 ? b.uid : null;
       if (GROUP_RE.test(room) && !checkToken(room, uid, b.token)) return send(403, { error: "Not a member of this group" });
+      // reply: the quoted text is read from the saved message (never trusted from the phone)
+      let replyTo = null, replySnip = null;
+      if (Number.isInteger(b.reply) && b.reply > 0) {
+        try {
+          const rr = await fetch(url + "?select=name,body,kind&id=eq." + b.reply + "&room=eq." + encodeURIComponent(room) + "&limit=1", { headers: sb });
+          const row = rr.ok ? (await rr.json())[0] : null;
+          if (row) { replyTo = b.reply; replySnip = row.kind ? "(removed message)" : clean(row.name, 24) + ": " + clean(row.body, 40); }
+        } catch (e) { /* no quote then, the message is still sent */ }
+      }
+      // @Everyone: staff any time, other people once every 30 minutes (and never in the global room)
+      if (/(^|[^A-Za-z0-9_])@everyone(?![A-Za-z0-9_])/i.test(body)) {
+        const er = await roleOfReq(b);
+        if (!er) {
+          if (room === "g") return send(400, { error: "@Everyone is not allowed in the Global room." });
+          if (!uid) return send(400, { error: "Bad user" });
+          const et = await lim.take(uid, "everyone", 1, 1800);
+          if (!et.ok) return send(429, { error: "You can use @Everyone once every 30 minutes. Try again in " + LM.fmtWait(et.resetIn) + ".", limit: true });
+        }
+      }
       // nobody can speak as the bot
       if (LM.normalize(String(b.name || "")).replace(/[^a-z]/g, "").indexOf("daffzbot") >= 0) return send(400, { error: "That name is reserved" });
       // filter (rude words, selling accounts) and the 24 hour limit. Staff are not checked.
@@ -614,7 +649,8 @@ exports.handler = async (event) => {
             await slog("system", uid, name, "autoblock", uid, name, why);
             return send(403, { error: "You are blocked from DaffzHub for " + banHours + " hours (" + why + ")", banned: true });
           }
-          await botSay(room, name + ": message removed (" + why + "). Warning " + st.used + "/" + LM.LIMITS.strike.max + ".");
+          // the message is not shown, but a small grey bubble stays so the chat still reads right
+          await fetch(url, { method: "POST", headers: Object.assign({ Prefer: "return=minimal" }, sb), body: JSON.stringify({ room, name, body: clean(String(why), 60) || "removed", uid, role: null, kind: "flt" }) }).catch(() => {});
           await slog("system", uid, name, "autofilter", uid, name, why + " | warning " + st.used + "/" + LM.LIMITS.strike.max);
           return send(400, { error: "Message not sent: " + why + ". Warning " + st.used + "/" + LM.LIMITS.strike.max + ".", filtered: true });
         }
@@ -622,7 +658,7 @@ exports.handler = async (event) => {
         if (!t.ok) return send(429, { error: "Message limit reached (" + LM.LIMITS.msg.max + " per 24 hours). Resets in " + LM.fmtWait(t.resetIn) + ".", limit: true });
         left = t.left;
       }
-      const r = await fetch(url, { method: "POST", headers: Object.assign({ Prefer: "return=minimal" }, sb), body: JSON.stringify({ room, name, body, uid, role: await roleOfReq(b) }) });
+      const r = await fetch(url, { method: "POST", headers: Object.assign({ Prefer: "return=minimal" }, sb), body: JSON.stringify({ room, name, body, uid, role: await roleOfReq(b), reply_to: replyTo, reply_snip: replySnip }) });
       if (!r.ok) return send(502, { error: "Could not save" });
       // now and then delete messages older than 1 day so the table stays small
       if (Math.random() < 0.05) {
@@ -630,6 +666,34 @@ exports.handler = async (event) => {
         fetch(url + "?created_at=lt." + encodeURIComponent(cutoff), { method: "DELETE", headers: sb }).catch(() => {});
       }
       return send(200, { ok: true, left });
+    }
+
+    // delete a message: the writer, the Owner / Admin of DaffzHub, or the Group Admin (in a group). The bubble stays: "deleted by".
+    if (b.action === "delete") {
+      if (count(hitsGet, ip, 60000) > 30) return send(429, { error: "Too many requests" });
+      if (typeof b.room !== "string" || !ROOM_RE.test(b.room) || !Number.isInteger(b.id) || b.id < 1) return send(400, { error: "Bad message" });
+      const room = b.room;
+      const duid = Number.isInteger(b.uid) && b.uid > 0 ? b.uid : null;
+      if (!duid) return send(400, { error: "Bad user" });
+      if (GROUP_RE.test(room) && !checkToken(room, duid, b.token)) return send(403, { error: "Not a member of this group" });
+      const rr = await fetch(url + "?select=id,name,uid,kind&id=eq." + b.id + "&room=eq." + encodeURIComponent(room) + "&limit=1", { headers: sb });
+      const row = rr.ok ? (await rr.json())[0] : null;
+      if (!row) return send(404, { error: "That message is gone" });
+      if (row.kind) return send(200, { ok: true });
+      let how = await roleOfReq(b);                       // "owner" | "admin" | null
+      if (!how && row.uid && row.uid === duid) how = "self";
+      if (!how && GROUP_RE.test(room) && (await groupAdminOf(room)) === duid) how = "gadmin";
+      if (!how) return send(403, { error: "You cannot delete this message" });
+      if (how === "self" || how === "gadmin") {
+        const t = await lim.take(duid, "del", 20, 3600);
+        if (!t.ok) return send(429, { error: "Too many deletes. Try again in " + LM.fmtWait(t.resetIn) + ".", limit: true });
+      }
+      const who = clean(b.name, 30) || "unknown";
+      const up = await fetch(url + "?id=eq." + b.id + "&room=eq." + encodeURIComponent(room), { method: "PATCH", headers: Object.assign({ Prefer: "return=minimal" }, sb),
+        body: JSON.stringify({ kind: "del", body: ".", del_by: who, del_role: how, reply_to: null, reply_snip: null }) });
+      if (!up.ok) return send(502, { error: "Could not delete" });
+      if (how !== "self") await slog(how, duid, who, "delmsg", row.uid, row.name, room);
+      return send(200, { ok: true });
     }
 
     // usage: what is left (peek), or one use of Control Player on a target player (op "use")
@@ -667,7 +731,28 @@ exports.handler = async (event) => {
       }
       const out = {};
       for (const [n, rows] of await Promise.all(jobs)) out[n] = rows;
-      return send(200, { rooms: out, denied });
+      // who made each group (the oldest member): the hub shows a Group Admin badge for that person
+      const gadmins = {};
+      for (const n of names) {
+        const room = b.rooms[n];
+        if (typeof room !== "string" || !GROUP_RE.test(room) || denied.indexOf(n) >= 0) continue;
+        const gu = await groupAdminOf(room);
+        if (gu) gadmins[n] = gu;
+      }
+      // deletions: the hub asks for deleted messages newer than the oldest one it shows (dmin)
+      const dels = {};
+      if (b.dmin && typeof b.dmin === "object") {
+        for (const n of names) {
+          const room = b.rooms[n];
+          const dm = b.dmin[n];
+          if (!Number.isInteger(dm) || dm < 1 || typeof room !== "string" || denied.indexOf(n) >= 0) continue;
+          try {
+            const dr = await fetch(url + "?select=id,del_by,del_role&kind=eq.del&room=eq." + encodeURIComponent(room) + "&id=gte." + dm + "&limit=60", { headers: sb });
+            if (dr.ok) dels[n] = await dr.json();
+          } catch (e) { /* next time */ }
+        }
+      }
+      return send(200, { rooms: out, denied, gadmins, dels });
     }
 
     // presence: "I am here" + who else is here (only DaffzHub users that also ask are told)
@@ -683,6 +768,14 @@ exports.handler = async (event) => {
         body: JSON.stringify({ room: b.room, uid, name, role: await roleOfReq(b), seen_at: new Date().toISOString() }),
       });
       if (!up.ok) return send(502, { error: "Could not save" });
+      // everyone who ever used DaffzHub (Staff Panel list): uid kept, name renewed, removed after 3 months without activity
+      if (Date.now() - (knownT.get(uid) || 0) > 300000) {
+        knownT.set(uid, Date.now());
+        if (knownT.size > 5000) knownT.clear();
+        fetch(kurl + "?on_conflict=uid", { method: "POST", headers: Object.assign({}, sb, { Prefer: "resolution=merge-duplicates,return=minimal" }),
+          body: JSON.stringify({ uid, name, role: await roleOfReq(b), last_room: b.room, place_id: Number.isInteger(b.place) && b.place > 0 ? b.place : null, last_seen: new Date().toISOString() }) }).catch(() => {});
+        if (Math.random() < 0.02) fetch(kurl + "?last_seen=lt." + encodeURIComponent(new Date(Date.now() - 90 * 86400000).toISOString()), { method: "DELETE", headers: sb }).catch(() => {});
+      }
       const since = new Date(Date.now() - 45000).toISOString();
       const r = await fetch(purl + "?select=uid,name,role&limit=100&room=eq." + encodeURIComponent(b.room) + "&seen_at=gte." + encodeURIComponent(since), { headers: sb });
       if (!r.ok) return send(502, { error: "Could not read" });
@@ -705,6 +798,22 @@ exports.handler = async (event) => {
         }
       }
       return send(200, { users });
+    }
+
+    // known: Staff Panel list of everyone who used DaffzHub (staff only). { key, page } -> { rows, total, online }
+    if (b.action === "known") {
+      if (count(hitsGet, ip, 60000) > 30) return send(429, { error: "Too many requests" });
+      const kr = await roleOfReq(b);
+      if (!kr) return send(403, { error: "Staff only" });
+      const off = Math.max(0, Math.min(5000, parseInt(b.offset, 10) || 0));
+      const qn = typeof b.q === "string" ? b.q.replace(/[^A-Za-z0-9_ ]/g, "").slice(0, 30) : "";
+      const filt = qn ? "&name=ilike.*" + encodeURIComponent(qn) + "*" : "";
+      const r = await fetch(kurl + "?select=uid,name,role,last_room,place_id,last_seen&order=last_seen.desc&limit=30&offset=" + off + filt, { headers: Object.assign({ Prefer: "count=exact" }, sb) });
+      if (!r.ok) return send(502, { error: "Could not read" });
+      const total = parseInt(String(r.headers.get("content-range") || "").split("/")[1], 10) || 0;
+      const rows = await r.json();
+      const now = Date.now();
+      return send(200, { rows: rows.map((x) => ({ uid: x.uid, name: x.name, role: x.role || null, room: x.last_room, place: x.place_id || null, ago: Math.max(0, Math.round((now - Date.parse(x.last_seen)) / 1000)), online: now - Date.parse(x.last_seen) < 120000 })), total });
     }
 
     // groups: join (also used to renew the token), leave, member count
@@ -1482,8 +1591,10 @@ function __mkreq() {
 const core = require("./lib/_guard")(require("./lib/_msg_core"));
 const S = require("./lib/_slots");
 const FREE = { staff: 1, stats: 1, translate: 1, feedback: 1 };
-// LITE: this server is only the last backup. It answers the basics only (seat, send, pull, usage, staff, groups).
-const LITE = { send: 1, pull: 1, usage: 1, staff: 1, gjoin: 1, gleave: 1, gmembers: 1 };
+// LITE (3.0): this server is only for reports and numbers: how many are online, reports, tickets and feedback.
+// No chat, no groups and no Staff Panel here (those live on the other servers).
+const LITE = { usage: 1, staff: 1, stats: 1, feedback: 1 };
+const REPORT_OPS = { poll: 1, rsend: 1, tsend: 1, tmine: 1, tcloseme: 1 };
 const out = (code, o) => ({ statusCode: code, headers: { "Content-Type": "application/json" }, body: JSON.stringify(o) });
 
 exports.handler = (({
@@ -1492,6 +1603,7 @@ exports.handler = (({
     try { b = JSON.parse(event.body || "{}"); } catch (e) { }
     const act = b && typeof b.action === "string" ? b.action : "";
     if (b && !LITE[act]) return out(503, { error: "Backup server: this feature is paused for now", lite: true });
+    if (b && act === "staff" && !REPORT_OPS[b.op]) return out(503, { error: "Staff Panel is not on this server", lite: true });
     if (b && !FREE[act]) {
       const g = await S.gate(b);
       if (g) return out(503, { error: S.FULL_MSG, seatFull: true, retryIn: S.RETRY });
