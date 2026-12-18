@@ -384,11 +384,14 @@ exports.handler = async (event) => {
   if (!base || !key) return send(500, { error: "Server is not configured" });
 
   const h = event.headers || {};
-  const ip = String(h["x-nf-client-connection-ip"] || h["x-forwarded-for"] || "unknown").split(",")[0].trim();
+  let ip = String(h["x-nf-client-connection-ip"] || h["x-forwarded-for"] || "unknown").split(",")[0].trim();
 
   let b;
   try { b = JSON.parse(event.body || "{}"); } catch (e) { return send(400, { error: "Bad JSON" }); }
   if (!b || typeof b !== "object") return send(400, { error: "Bad request" });
+
+  // 3.2: limits count per person (ip + uid), not per network alone, so phones that share one carrier address do not block each other
+  if (b.uid !== undefined && b.uid !== null) ip = ip + "|" + String(b.uid).replace(/[^0-9]/g, "").slice(0, 16);
 
   const sb = { apikey: key, Authorization: "Bearer " + key, "Content-Type": "application/json" };
   const url = base.replace(/\/+$/, "") + "/rest/v1/dh_messages";
@@ -598,7 +601,7 @@ exports.handler = async (event) => {
     if (b.action === "send") {
       if (typeof b.room !== "string" || !ROOM_RE.test(b.room)) return send(400, { error: "Bad room" });
       const room = b.room;
-      const gap = room === "g" ? 10000 : 3000;
+      const gap = room === "g" ? 9000 : 2500;
       const recent = (hitsSend.get(ip) || []).filter((t) => Date.now() - t < gap);
       if (recent.length) return send(429, { error: "Too fast, wait a moment" });
       count(hitsSend, ip, 60000);
@@ -1031,7 +1034,7 @@ exports.handler = async (event) => {
 
     // staff: one action with an "op". Open to everybody: poll, accept, decline, appeal. The rest needs a staff key.
     if (b.action === "staff") {
-      if (count(hitsStaff, ip, 60000) > 60) return send(429, { error: "Too many requests" });
+      if (count(hitsStaff, ip, 60000) > 120) return send(429, { error: "Too many requests" });
       const op = typeof b.op === "string" ? b.op : "";
       const uid = isUid(b.uid) ? b.uid : null;
       const myName = clean(b.name, 30);
