@@ -1021,7 +1021,7 @@ exports.handler = async (event) => {
         const n = parseInt(String(r.headers.get("content-range") || "").split("/")[1], 10);
         return Number.isFinite(n) ? n : 0;
       };
-      const [online, day, week, month, total] = await Promise.all([countSince(120000), countSince(86400000), countSince(7 * 86400000), countSince(30 * 86400000), countSince(0)]);
+      const [online, day, week, month, total] = await Promise.all([countSince(360000), countSince(86400000), countSince(7 * 86400000), countSince(30 * 86400000), countSince(0)]);
       statsCache = { t: now, data: { online, day, week, month, total } };
       lim.histNote(online).catch(() => {});   // hourly history for the Monitor chart
       if (Math.random() < 0.02) {
